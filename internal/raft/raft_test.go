@@ -1588,7 +1588,7 @@ func TestMakeReplicateMessage(t *testing.T) {
 	}
 	ne(r.appendEntries(ents), t)
 	sz := noop.SizeUpperLimit() + ents[0].SizeUpperLimit() + ents[1].SizeUpperLimit() + 1
-	msg, err := r.makeReplicateMessage(2, 1, uint64(sz))
+	msg, err := r.makeReplicateMessage(2, 1, uint64(sz), false)
 	if err != nil {
 		t.Errorf("make Replicate failed %v", err)
 	}
@@ -1602,7 +1602,7 @@ func TestMakeReplicateMessage(t *testing.T) {
 	}
 	noopEntry := pb.Entry{Index: 1, Term: 1, Type: pb.ApplicationEntry}
 	noopEntrySize := uint64(noopEntry.SizeUpperLimit())
-	msg, err = r.makeReplicateMessage(2, 1, noopEntrySize+uint64(ents[1].SizeUpperLimit()))
+	msg, err = r.makeReplicateMessage(2, 1, noopEntrySize+uint64(ents[1].SizeUpperLimit()), false)
 	if err != nil {
 		t.Errorf("failed to get gReplicate")
 	}
@@ -3452,4 +3452,144 @@ func TestSetLeaderIDWillSetLeaderInfo(t *testing.T) {
 	r.setLeaderID(100)
 	assert.Equal(t, uint64(100), r.leaderID)
 	assert.Equal(t, &pb.LeaderUpdate{LeaderID: 100, Term: 200}, r.leaderUpdate)
+}
+
+type countingLogDB struct {
+	ILogDB
+	reads int
+}
+
+func (db *countingLogDB) Entries(low, high, maxSize uint64) ([]pb.Entry, error) {
+	db.reads++
+	return db.ILogDB.Entries(low, high, maxSize)
+}
+
+func TestRetryProbesPersistedPrefixBeforeReadingEntries(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		follower []pb.Entry
+		prefix   int
+	}{
+		{"empty", nil, 0},
+		{"conflict", []pb.Entry{{Index: 1, Term: 1}, {Index: 2, Term: 1}}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := &countingLogDB{ILogDB: NewTestLogDB()}
+			ne(db.Append([]pb.Entry{{Index: 1, Term: 1}, {Index: 2, Term: 2}, {Index: 3, Term: 2}}), t)
+			db.SetState(pb.State{Term: 2, Commit: 3})
+			st := NewTestLogDB()
+			ne(st.Append(tc.follower), t)
+			st.SetState(pb.State{Term: 2, Commit: uint64(tc.prefix)})
+			peers := []uint64{1, 2}
+			leaderNode := newTestRaft(1, peers, 10, 1, db)
+			followerNode := newTestRaft(2, peers, 10, 1, st)
+			leaderNode.becomeCandidate()
+			ne(leaderNode.becomeLeader(), t)
+			db.reads = 0
+			take := func(r *raft, typ pb.MessageType) pb.Message {
+				t.Helper()
+				msgs := r.readMessages()
+				if len(msgs) != 1 || msgs[0].Type != typ {
+					t.Fatalf("expected one %v, got %+v", typ, msgs)
+				}
+				return msgs[0]
+			}
+			// The newly elected leader's first append misses the follower's tail.
+			leaderNode.sendReplicateMessage(2)
+			ne(followerNode.Handle(take(leaderNode, pb.Replicate)), t)
+			ne(leaderNode.Handle(take(followerNode, pb.ReplicateResp)), t)
+			for prev := len(tc.follower); prev >= tc.prefix; prev-- {
+				checkProbe := func() pb.Message {
+					t.Helper()
+					m := take(leaderNode, pb.Replicate)
+					if m.LogIndex != uint64(prev) || len(m.Entries) != 0 || db.reads != 0 {
+						t.Fatalf("prev %d, got %d with %d entries, %d reads",
+							prev, m.LogIndex, len(m.Entries), db.reads)
+					}
+					return m
+				}
+				// Drop the first probe. Heartbeats must retry without loading
+				// the suffix while the previous index/term is unconfirmed.
+				checkProbe()
+				ne(leaderNode.Handle(pb.Message{Type: pb.HeartbeatResp, From: 2, Term: leaderNode.term}), t)
+				ne(followerNode.Handle(checkProbe()), t)
+				resp := take(followerNode, pb.ReplicateResp)
+				if resp.Reject != (prev > tc.prefix) {
+					t.Fatalf("unexpected response at %d: %+v", prev, resp)
+				}
+				ne(leaderNode.Handle(resp), t)
+				if prev == tc.prefix {
+					// A delayed duplicate confirmation must not resend the batch.
+					ne(leaderNode.Handle(resp), t)
+					break
+				}
+			}
+			m := take(leaderNode, pb.Replicate)
+			if db.reads != 1 || m.LogIndex != uint64(tc.prefix) ||
+				len(m.Entries) == 0 || m.Entries[0].Index != uint64(tc.prefix+1) {
+				t.Fatalf("unexpected catch-up after %d reads: %+v", db.reads, m)
+			}
+			if leaderNode.remotes[2].match != uint64(tc.prefix) || leaderNode.log.committed != 3 {
+				t.Fatal("probe advanced progress beyond the confirmed prefix")
+			}
+			ne(followerNode.Handle(m), t)
+			ne(leaderNode.Handle(take(followerNode, pb.ReplicateResp)), t)
+			ne(followerNode.Handle(take(leaderNode, pb.Replicate)), t)
+			if leaderNode.remotes[2].match != 4 || leaderNode.log.committed != 4 || followerNode.log.committed != 4 {
+				t.Fatal("follower did not catch up and commit the leader's no-op")
+			}
+		})
+	}
+}
+
+func TestCompactionWhileProbingFallsBackToSnapshot(t *testing.T) {
+	db := NewTestLogDB()
+	ne(db.Append([]pb.Entry{{Index: 1, Term: 1}, {Index: 2, Term: 1}}), t)
+	db.SetState(pb.State{Term: 1, Commit: 2})
+	r := newTestRaft(1, []uint64{1, 2}, 10, 1, db)
+	r.becomeCandidate()
+	ne(r.becomeLeader(), t)
+	ne(r.Handle(pb.Message{Type: pb.ReplicateResp, From: 2, Term: r.term,
+		Reject: true, LogIndex: 2, Hint: 1}), t)
+	msgs := r.readMessages()
+	if len(msgs) != 1 || msgs[0].LogIndex != 1 || len(msgs[0].Entries) != 0 {
+		t.Fatalf("expected a probe at index 1, got %+v", msgs)
+	}
+	ne(db.CreateSnapshot(pb.Snapshot{Index: 2, Term: 1}), t)
+	ne(db.Compact(2), t)
+	ne(r.Handle(pb.Message{Type: pb.HeartbeatResp, From: 2, Term: r.term}), t)
+	msgs = r.readMessages()
+	if len(msgs) != 1 || msgs[0].Type != pb.InstallSnapshot || msgs[0].Snapshot.Index != 2 {
+		t.Fatalf("expected snapshot after compaction, got %+v", msgs)
+	}
+}
+
+func TestProbeAfterUnreachableResumesFromKnownMatch(t *testing.T) {
+	db := NewTestLogDB()
+	ne(db.Append([]pb.Entry{{Index: 1, Term: 1}, {Index: 2, Term: 1}}), t)
+	db.SetState(pb.State{Term: 1, Commit: 2})
+	r := newTestRaft(1, []uint64{1, 2}, 10, 1, db)
+	r.becomeCandidate()
+	ne(r.becomeLeader(), t)
+	rp := r.remotes[2]
+	rp.match = 1
+	rp.becomeReplicate()
+	ne(r.Handle(pb.Message{Type: pb.Unreachable, From: 2}), t)
+	ne(r.Handle(pb.Message{Type: pb.HeartbeatResp, From: 2, Term: r.term}), t)
+	msgs := r.readMessages()
+	if len(msgs) != 1 || msgs[0].LogIndex != 1 || len(msgs[0].Entries) != 0 {
+		t.Fatalf("expected probe at known match, got %+v", msgs)
+	}
+	ack := pb.Message{Type: pb.ReplicateResp, From: 2, Term: r.term, LogIndex: 1}
+	old := ack
+	old.Term--
+	ne(r.Handle(old), t)
+	if len(r.readMessages()) != 0 || !rp.isPaused() {
+		t.Fatal("stale response resumed replication")
+	}
+	ne(r.Handle(ack), t)
+	msgs = r.readMessages()
+	if len(msgs) != 1 || len(msgs[0].Entries) == 0 || msgs[0].Entries[0].Index != 2 || rp.match != 1 {
+		t.Fatalf("expected append after confirmed match, got %+v, %s", msgs, rp)
+	}
 }

@@ -737,10 +737,20 @@ func makeWitnessSnapshot(snapshot pb.Snapshot) pb.Snapshot {
 }
 
 func (r *raft) makeReplicateMessage(to uint64,
-	next uint64, maxSize uint64) (pb.Message, error) {
+	next, maxSize uint64, probe bool) (pb.Message, error) {
 	term, err := r.log.term(next - 1)
 	if err != nil {
 		return pb.Message{}, err
+	}
+	m := pb.Message{
+		To:       to,
+		Type:     pb.Replicate,
+		LogIndex: next - 1,
+		LogTerm:  term,
+		Commit:   r.log.committed,
+	}
+	if probe {
+		return m, nil
 	}
 	entries, err := r.log.entries(next, maxSize)
 	if err != nil {
@@ -759,14 +769,8 @@ func (r *raft) makeReplicateMessage(to uint64,
 	if _, ok := r.witnesses[to]; ok {
 		entries = makeMetadataEntries(entries)
 	}
-	return pb.Message{
-		To:       to,
-		Type:     pb.Replicate,
-		LogIndex: next - 1,
-		LogTerm:  term,
-		Entries:  entries,
-		Commit:   r.log.committed,
-	}, nil
+	m.Entries = entries
+	return m, nil
 }
 
 func makeMetadataEntries(entries []pb.Entry) []pb.Entry {
@@ -800,7 +804,13 @@ func (r *raft) sendReplicateMessage(to uint64) {
 	if rp.isPaused() {
 		return
 	}
-	m, err := r.makeReplicateMessage(to, rp.next, maxEntrySize)
+	// Heartbeat responses can reopen a retry before the previous append
+	// is acknowledged. Check the prefix with an empty append before loading
+	// a batch from LogDB. Keep the normal path for compacted ranges so it
+	// can fall back to a snapshot.
+	probe := rp.state == remoteRetry && rp.next < r.log.inmem.markerIndex &&
+		rp.next >= r.log.firstIndex()
+	m, err := r.makeReplicateMessage(to, rp.next, maxEntrySize, probe)
 	if err != nil {
 		// log not available due to compaction, send snapshot
 		if !rp.isActive() {
@@ -812,6 +822,8 @@ func (r *raft) sendReplicateMessage(to uint64) {
 		plog.Infof("%s is sending snapshot (%d) to %s, r.Next %d, r.Match %d, %v",
 			r.describe(), index, ReplicaID(to), rp.next, rp.match, err)
 		rp.becomeSnapshot(index)
+	} else if probe {
+		rp.state = remoteProbe
 	} else if len(m.Entries) > 0 {
 		lastIndex := m.Entries[len(m.Entries)-1].Index
 		rp.progress(lastIndex)
@@ -1911,6 +1923,11 @@ func (r *raft) handleLeaderReplicateResp(m pb.Message, rp *remote) error {
 				r.log.lastIndex() == rp.match {
 				r.sendTimeoutNowMessage(r.leaderTransferTarget)
 			}
+		} else if rp.state == remoteProbe && m.LogIndex == rp.match && rp.next == rp.match+1 {
+			// Probing an already matched prefix (including index zero) cannot
+			// advance match. Resume without counting a new acknowledgement.
+			rp.becomeReplicate()
+			r.sendReplicateMessage(m.From)
 		}
 	} else {
 		// the replication flow control code is derived from etcd raft, it resets

@@ -56,6 +56,7 @@ const (
 	remoteWait
 	remoteReplicate
 	remoteSnapshot
+	remoteProbe // waiting for an empty Replicate to confirm next-1
 )
 
 var remoteNames = []string{
@@ -63,6 +64,7 @@ var remoteNames = []string{
 	"Wait",
 	"Replicate",
 	"Snapshot",
+	"Probe",
 }
 
 func (r remoteStateType) String() string {
@@ -117,7 +119,7 @@ func (r *remote) retryToWait() {
 }
 
 func (r *remote) waitToRetry() {
-	if r.state == remoteWait {
+	if r.state == remoteWait || r.state == remoteProbe {
 		r.state = remoteRetry
 	}
 }
@@ -198,7 +200,7 @@ func (r *remote) isPaused() bool {
 	switch r.state {
 	case remoteRetry:
 		return false
-	case remoteWait:
+	case remoteWait, remoteProbe:
 		return true
 	case remoteReplicate:
 		return false
